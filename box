@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Claude agent box: one Remote Control agent per folder. Run ./box help.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+
+IMAGE=claude-agent-box:local
+# Box commands plus the shared services: an agent's hostname would shadow
+# the service name inside that agent (e.g. HTTP_PROXY=http://proxy:3128).
+RESERVED=" help ls rm shell logs proxy update down dind preview samba "
+
+usage() { cat <<'EOF'
+./box                      start everything and list agents
+./box <folder> [name]      add an agent for <folder> and start it; it appears
+                           as <name> (default: folder name) in Remote Control
+./box rm <name>            remove an agent (the folder itself is untouched)
+./box shell <name>         bash inside an agent, in its folder
+./box logs [name]          follow output of one agent (or everything)
+./box proxy [open|strict]  show or switch squid: strict = allowlist,
+                           open = any website except your LAN
+./box update               rebuild the image (newer Claude Code), recreate agents
+./box down                 stop everything; ./box brings it all back
+./box <anything else>      passed to docker compose, e.g. ./box ps
+EOF
+}
+
+die()  { echo "box: $*" >&2; exit 1; }
+getenv() { sed -n "s/^$1=//p" .env 2>/dev/null | tail -1; }
+setenv() {   # update one key in .env, keep the rest
+  touch .env
+  { grep -v "^$1=" .env || true; echo "$1=$2"; } > .env.tmp && mv .env.tmp .env
+}
+
+yamlq() { local y=${1//\"/\\\"}; echo "${y//\$/\$\$}"; }   # quote for YAML, escape compose's $
+
+# Samba shares every agent's folder as /shares/<name> (agents/.samba.yml).
+samba_file() {
+  local f n out=agents/.samba.yml
+  ls agents/*.yml >/dev/null 2>&1 || { rm -f "$out"; return 0; }
+  { echo "# Written by ./box: each agent's folder as a subfolder of the samba share."
+    echo "services:"; echo "  samba:"; echo "    volumes:"
+    for f in agents/*.yml; do
+      n=$(basename "$f" .yml)
+      echo "      - { type: bind, source: \"$(yamlq "$(agent_folder "$n")")\", target: \"/shares/$n\" }"
+    done
+  } > "$out"
+}
+
+# Every agents/<name>.yml becomes part of the compose project via COMPOSE_FILE.
+sync_files() {
+  local files=docker-compose.yml f
+  samba_file
+  for f in agents/*.yml agents/.samba.yml; do [ -e "$f" ] && files="$files:$f"; done
+  [ "$(getenv COMPOSE_FILE)" = "$files" ] || setenv COMPOSE_FILE "$files"
+  export COMPOSE_FILE="$files"
+}
+
+setup() {
+  [ -n "$(getenv DIND_ROOT)" ] || setenv DIND_ROOT "$HOME"
+  [ -n "$(getenv BOX_UID)" ] || setenv BOX_UID "$(id -u)"   # samba writes files as you
+  [ -n "$(getenv BOX_GID)" ] || setenv BOX_GID "$(id -g)"
+  if [[ ",$(getenv COMPOSE_PROFILES)," == *,samba,* ]] && [ -z "$(getenv SAMBA_PASSWORD)" ]; then
+    die "samba is enabled (COMPOSE_PROFILES) but SAMBA_PASSWORD is empty in .env"
+  fi
+  sync_files
+}
+
+mode() { local m; m=$(getenv SQUID_MODE); echo "${m:-strict}"; }
+agent_folder() { sed -n 's/^# folder: //p' "agents/$1.yml"; }
+
+list() {
+  local st f n s
+  st=$(docker compose ps -a --format '{{.Service}} {{.State}}' 2>/dev/null || true)
+  if ! ls agents/*.yml >/dev/null 2>&1; then
+    echo "No agents yet. Add one: ./box <folder>"
+  else
+    printf '%-16s %-10s %s\n' AGENT STATE FOLDER
+    for f in agents/*.yml; do
+      n=$(basename "$f" .yml)
+      s=$(awk -v s="agent-$n" '$1==s {print $2}' <<<"$st")
+      printf '%-16s %-10s %s\n' "$n" "${s:-stopped}" "$(agent_folder "$n")"
+    done
+  fi
+  echo "proxy: $(mode)"
+  echo "./box help for commands"
+}
+
+add() {
+  local dir name f root
+  dir=$(realpath -e "$1" 2>/dev/null) && [ -d "$dir" ] || die "not a folder: $1"
+  name=$(basename "${2:-$dir}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+|-+$//g')
+  [ -n "$name" ] || die "can't make a name from '${2:-$dir}', pass one: ./box $1 <name>"
+  [[ "$RESERVED" != *" $name "* ]] || die "'$name' is reserved, pass another name: ./box $1 <name>"
+  f="agents/$name.yml"
+  local other   # Remote Control serves a folder once per machine
+  other=$(grep -lxF "# folder: $dir" agents/*.yml 2>/dev/null | head -1 | xargs -r basename -s .yml || true)
+  [ -z "$other" ] || [ "$other" = "$name" ] || die "$dir already has agent '$other'"
+  if [ -f "$f" ]; then
+    [ "$(agent_folder "$name")" = "$dir" ] || \
+      die "agent '$name' already uses $(agent_folder "$name"); pass another name: ./box $1 <name>"
+  else
+    mkdir -p agents
+    local y; y=$(yamlq "$dir")
+    cat > "$f" <<EOF
+# Written by ./box - remove with: ./box rm $name
+# folder: $dir
+services:
+  agent-$name:
+    extends: { file: agent.base.yml, service: agent }
+    # Remote Control shows the agent under this name.
+    hostname: $name
+    working_dir: "$y"
+    volumes:
+      - { type: bind, source: "$y", target: "$y" }
+    environment:
+      CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX: $name
+    depends_on:
+      proxy: { condition: service_healthy }
+      dind: { condition: service_healthy }
+    command: [claude, remote-control, --name, $name, --permission-mode, bypassPermissions, --spawn, same-dir]
+EOF
+    echo "Added agent '$name' -> $dir"
+  fi
+  root=$(getenv DIND_ROOT)
+  case "$dir/" in "${root%/}"/*) ;; *)
+    echo "Note: $dir is outside DIND_ROOT ($root); docker bind mounts from this agent won't work." ;;
+  esac
+}
+
+up() {
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" .
+  docker compose up -d --remove-orphans
+  echo
+  list
+}
+
+[ $# -gt 0 ] || set -- up
+case "$1" in
+  help|-h|--help) usage; exit ;;
+esac
+
+setup
+
+case "$1" in
+  up)   up ;;
+  ls)   list ;;
+  rm)
+    [ $# -ge 2 ] || die "usage: ./box rm <name>"
+    n=$2
+    if [ ! -f "agents/$n.yml" ] && [ -d "$2" ]; then   # given a folder: find its agent
+      d=$(realpath "$2")
+      n=$(grep -lxF "# folder: $d" agents/*.yml 2>/dev/null | head -1 | xargs -r basename -s .yml || true)
+    fi
+    [ -n "$n" ] && [ -f "agents/$n.yml" ] || die "no agent '$2' (see ./box ls)"
+    docker compose rm -sf "agent-$n"
+    rm "agents/$n.yml"; sync_files
+    echo "Removed agent '$n'." ;;
+  shell)
+    [ $# -ge 2 ] || die "usage: ./box shell <name>"
+    exec docker compose exec "agent-$2" bash ;;
+  logs)
+    exec docker compose logs -f ${2:+"agent-$2"} ;;
+  proxy)
+    if [ $# -lt 2 ]; then echo "proxy: $(mode)"; exit; fi
+    [[ "$2" == open || "$2" == strict ]] || die "usage: ./box proxy open|strict"
+    setenv SQUID_MODE "$2"
+    docker compose up -d proxy
+    echo "proxy: $2" ;;
+  update)
+    docker build --pull --no-cache -t "$IMAGE" .
+    up ;;
+  *)
+    if [ -d "$1" ]; then add "$@"; sync_files; up
+    else exec docker compose "$@"; fi ;;
+esac

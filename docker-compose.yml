@@ -1,0 +1,117 @@
+name: claude-agent-box
+
+x-proxy-env: &proxy-env
+  HTTP_PROXY: http://proxy:3128
+  HTTPS_PROXY: http://proxy:3128
+  http_proxy: http://proxy:3128
+  https_proxy: http://proxy:3128
+  # Without this, agents' requests to sibling services get sent to squid
+  # and denied. Claude Code honours NO_PROXY (space- or comma-separated).
+  NO_PROXY: localhost,127.0.0.1,dind,proxy,preview,.local
+  no_proxy: localhost,127.0.0.1,dind,proxy,preview,.local
+
+services:
+  proxy:
+    image: ubuntu/squid
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      # strict = allowlist, open = anything but LAN. Switch: ./box proxy open|strict
+      - ./squid.d/${SQUID_MODE:-strict}.conf:/etc/squid/rules.conf:ro
+    networks: [isolated, internet]
+    restart: unless-stopped
+    sysctls:
+      # dns_v4_first is obsolete/ignored in Squid 6.x (see cache.log). This
+      # container has no real IPv6 route, so without this squid still tries
+      # AAAA first, the connect hangs/aborts, and it reads like a 503 outage.
+      - net.ipv6.conf.all.disable_ipv6=1
+    healthcheck:
+      # depends_on alone only waits for the container to START. Squid needs a
+      # moment to parse the config and bind; without this the agents' first
+      # requests fail with connection refused.
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/127.0.0.1/3128' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # Agents are not defined here. `./box <folder>` writes agents/<name>.yml
+  # (extending agent.base.yml) and lists it in COMPOSE_FILE in .env, so plain
+  # `docker compose ps/logs/down` sees them as part of this project.
+
+  # Docker daemon all agents share. On `isolated`, so its image pulls go
+  # through squid too.
+  dind:
+    image: docker:27-dind
+    privileged: true
+    restart: unless-stopped
+    depends_on:
+      proxy:
+        condition: service_healthy
+    environment:
+      <<: *proxy-env
+      DOCKER_TLS_CERTDIR: ""
+    command: ["--host=tcp://0.0.0.0:2375", "--host=unix:///var/run/docker.sock"]
+    volumes:
+      # SAME host path, SAME container path as the agents (each agent mounts its
+      # folder at its real host path). The dind daemon resolves bind mounts
+      # against its own filesystem, so docker -v / compose volumes work for any
+      # agent folder under DIND_ROOT (default: $HOME; ./box also writes it to .env).
+      - ${DIND_ROOT:-$HOME}:${DIND_ROOT:-$HOME}
+      - dind-storage:/var/lib/docker
+    networks: [isolated]
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # Static reverse proxy so you can open the app from the host/phone without
+  # giving dind (and therefore the agents) a route to the internet.
+  # Agents cannot execute anything in here.
+  preview:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [isolated, preview_net]
+    ports:
+      - "3000:3000"
+      - "5173:5173"
+      - "9900:8000"
+
+  # Optional SMB share 'agents' with every agent's folder as a subfolder, so
+  # they open from another PC's file manager. Files are owned by BOX_UID.
+  # Off by default: set COMPOSE_PROFILES=samba and SAMBA_PASSWORD in .env.
+  # `isolated` is internal:true, which blocks port publishing outright, so this
+  # needs `preview_net` too (same trick as `preview`) to reach the LAN.
+  samba:
+    profiles: [samba]
+    image: dperson/samba
+    environment:
+      TZ: "UTC"
+    command: >
+      -u "claude;${SAMBA_PASSWORD:-};${BOX_UID:-1000};claude;${BOX_GID:-1000}"
+      -s "agents;/shares;yes;no;no;claude"
+      -g "force user = claude"
+      -g "force group = claude"
+    # One subfolder per agent: ./box writes agents/.samba.yml with a bind mount
+    # per agent (/shares/<name>). The root itself is read-only and empty.
+    tmpfs:
+      - /shares:mode=755
+    networks: [isolated, preview_net]
+    ports:
+      - "445:445"
+    restart: unless-stopped
+
+volumes:
+  claude-home:
+  dind-storage:
+
+networks:
+  isolated:
+    internal: true
+  internet:
+    driver: bridge
+  preview_net:
+    driver: bridge

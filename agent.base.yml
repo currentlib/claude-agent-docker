@@ -1,0 +1,47 @@
+# Template for every agent. Not loaded on its own: `./box <folder>` writes
+# agents/<name>.yml, which extends this service and adds the name and folder.
+# Changes here apply to all agents on the next `./box`.
+
+x-proxy-env: &proxy-env          # same as in docker-compose.yml
+  HTTP_PROXY: http://proxy:3128
+  HTTPS_PROXY: http://proxy:3128
+  http_proxy: http://proxy:3128
+  https_proxy: http://proxy:3128
+  NO_PROXY: localhost,127.0.0.1,dind,proxy,preview,.local
+  no_proxy: localhost,127.0.0.1,dind,proxy,preview,.local
+
+services:
+  agent:
+    # Built once by ./box (docker build -t claude-agent-box:local .), shared by all agents.
+    image: claude-agent-box:local
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    # remote-control draws a small TUI and reads keys; a TTY keeps it happy.
+    tty: true
+    stdin_open: true
+    environment:
+      <<: *proxy-env
+      TERM: xterm-256color
+      DOCKER_HOST: tcp://dind:2375
+      # ANTHROPIC_API_KEY deliberately absent — see README.
+    volumes:
+      # One login for all agents. Memory/history stay separate because Claude
+      # keys them by folder path, and every agent works in its own folder.
+      - claude-home:/home/node
+    networks: [isolated]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    ulimits:
+      nofile: { soft: 8192, hard: 8192 }
+    deploy:
+      resources:
+        limits:
+          # Per agent. Set AGENT_CPUS / AGENT_MEMORY in .env.
+          cpus: "${AGENT_CPUS:-2}"
+          memory: "${AGENT_MEMORY:-4g}"
+          # Not top-level `pids_limit`: Compose v2 normalizes that to this same
+          # key and rejects the project if a `deploy.resources.limits` block is
+          # also present. A memory cap alone doesn't stop a fork bomb.
+          pids: 512
