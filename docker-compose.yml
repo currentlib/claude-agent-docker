@@ -42,7 +42,11 @@ services:
   # through squid too.
   dind:
     image: docker:27-dind
-    privileged: true
+    # Default: privileged runc (escape-prone, see README). With Sysbox installed
+    # on the host, set DIND_RUNTIME=sysbox-runc in .env: ./box then also sets
+    # DIND_PRIVILEGED=false, and dind runs unprivileged in a user namespace.
+    runtime: ${DIND_RUNTIME:-runc}
+    privileged: ${DIND_PRIVILEGED:-true}
     restart: unless-stopped
     depends_on:
       proxy:
@@ -52,11 +56,10 @@ services:
       DOCKER_TLS_CERTDIR: ""
     command: ["--host=tcp://0.0.0.0:2375", "--host=unix:///var/run/docker.sock"]
     volumes:
-      # SAME host path, SAME container path as the agents (each agent mounts its
-      # folder at its real host path). The dind daemon resolves bind mounts
-      # against its own filesystem, so docker -v / compose volumes work for any
-      # agent folder under DIND_ROOT (default: $HOME; ./box also writes it to .env).
-      - ${DIND_ROOT:-$HOME}:${DIND_ROOT:-$HOME}
+      # Each agent's folder is mounted here at the SAME path as in the agent by
+      # agents/.dind.yml (written by ./box). dind resolves bind mounts against
+      # its own filesystem, so docker -v works inside an agent's folder, and
+      # only there: the rest of the host is not visible to dind.
       - dind-storage:/var/lib/docker
     networks: [isolated]
     healthcheck:

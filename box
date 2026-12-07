@@ -45,17 +45,37 @@ samba_file() {
   } > "$out"
 }
 
+# dind gets only the agent folders (same path as in the agents), not all of $HOME.
+dind_file() {
+  local f n d out=agents/.dind.yml
+  ls agents/*.yml >/dev/null 2>&1 || { rm -f "$out"; return 0; }
+  { echo "# Written by ./box: agent folders visible to dind, at the same paths as in the agents."
+    echo "services:"; echo "  dind:"; echo "    volumes:"
+    for f in agents/*.yml; do
+      n=$(basename "$f" .yml); d=$(yamlq "$(agent_folder "$n")")
+      echo "      - { type: bind, source: \"$d\", target: \"$d\" }"
+    done
+  } > "$out"
+}
+
 # Every agents/<name>.yml becomes part of the compose project via COMPOSE_FILE.
 sync_files() {
   local files=docker-compose.yml f
-  samba_file
-  for f in agents/*.yml agents/.samba.yml; do [ -e "$f" ] && files="$files:$f"; done
+  samba_file; dind_file
+  for f in agents/*.yml agents/.samba.yml agents/.dind.yml; do [ -e "$f" ] && files="$files:$f"; done
   [ "$(getenv COMPOSE_FILE)" = "$files" ] || setenv COMPOSE_FILE "$files"
   export COMPOSE_FILE="$files"
 }
 
 setup() {
-  [ -n "$(getenv DIND_ROOT)" ] || setenv DIND_ROOT "$HOME"
+  # Sysbox runs dind unprivileged; plain runc needs privileged.
+  if [ "$(getenv DIND_RUNTIME)" = sysbox-runc ]; then
+    docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q sysbox-runc || \
+      die "DIND_RUNTIME=sysbox-runc but Sysbox is not installed on this host (https://github.com/nestybox/sysbox)"
+    [ "$(getenv DIND_PRIVILEGED)" = false ] || setenv DIND_PRIVILEGED false
+  elif [ -n "$(getenv DIND_PRIVILEGED)" ]; then
+    setenv DIND_PRIVILEGED true
+  fi
   [ -n "$(getenv BOX_UID)" ] || setenv BOX_UID "$(id -u)"   # samba writes files as you
   [ -n "$(getenv BOX_GID)" ] || setenv BOX_GID "$(id -g)"
   if [[ ",$(getenv COMPOSE_PROFILES)," == *,samba,* ]] && [ -z "$(getenv SAMBA_PASSWORD)" ]; then
@@ -85,7 +105,7 @@ list() {
 }
 
 add() {
-  local dir name f root
+  local dir name f
   dir=$(realpath -e "$1" 2>/dev/null) && [ -d "$dir" ] || die "not a folder: $1"
   name=$(basename "${2:-$dir}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+|-+$//g')
   [ -n "$name" ] || die "can't make a name from '${2:-$dir}', pass one: ./box $1 <name>"
@@ -120,10 +140,6 @@ services:
 EOF
     echo "Added agent '$name' -> $dir"
   fi
-  root=$(getenv DIND_ROOT)
-  case "$dir/" in "${root%/}"/*) ;; *)
-    echo "Note: $dir is outside DIND_ROOT ($root); docker bind mounts from this agent won't work." ;;
-  esac
 }
 
 up() {

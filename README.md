@@ -66,9 +66,8 @@ Every service has `restart: unless-stopped`. With Docker enabled at boot
   project, so `docker compose ps`, Docker Desktop and Portainer group them.
 - Each agent sees only its folder, mounted at the **same path as on the host**. This keeps two things working:
   - Docker: the shared `dind` resolves bind mounts in its own filesystem, where
-    `DIND_ROOT` (default: your `$HOME`) is mounted at the same path.
+    every agent folder is mounted at the same path (`agents/.dind.yml`, written by `./box`).
   - Memory: Claude keys memory and history by folder path, so agents don't mix them.
-- Folders outside `DIND_ROOT` work, but docker bind mounts from those agents don't.
 - Sessions run with `--permission-mode bypassPermissions`, and on start the
   entrypoint marks the agent's folder as trusted, so nothing asks for approval.
   Containment comes from the container and the proxy. Edit the `command` in
@@ -123,9 +122,13 @@ your whole LAN.
 
 - Agents: no capabilities (`cap_drop: [ALL]`), no privilege escalation,
   memory/CPU/pids capped, no network route except through squid.
-- `dind`: `privileged: true`, standard for Docker-in-Docker, and the one component
-  with a plausible path to host-kernel access. It mounts `DIND_ROOT` read-write,
-  so any agent can reach files there via `docker run -v`. Separate folders give
-  separate context, not a security boundary. Set a narrower `DIND_ROOT` in `.env`
-  to limit what's exposed.
+- `dind`: by default `privileged: true` (standard for Docker-in-Docker). An agent can
+  start a privileged container inside it, which is a plausible path to host-kernel
+  access. Fix: install [Sysbox](https://github.com/nestybox/sysbox) on the host and set
+  `DIND_RUNTIME=sysbox-runc` in `.env`; dind then runs unprivileged in a user
+  namespace. If dind fails to start after switching, remove its old storage:
+  `./box down && docker volume rm claude-agent-box_dind-storage` (images are re-pulled).
+  Either way dind only sees the agent folders, not the rest of the host, but any
+  agent can reach every agent folder via `docker run -v`, so folders are context
+  separation, not a security boundary.
 - Agent folders are mounted read-write by design.
